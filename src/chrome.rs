@@ -1,19 +1,21 @@
-//! Read the LinkedIn session from the resident Chrome over the DevTools protocol,
-//! the browser fabcli, sfabcli, mixamocli, spliceclaw and robcli share.
+//! Read the LinkedIn session from your everyday Chrome over the DevTools protocol,
+//! the way spliceclaw and robcli do.
 //!
-//! The resident Chrome runs with `--remote-debugging-port` (default 9223) and its
-//! own `--user-data-dir`. linkclaw reads its User-Agent from `/json/version`, lists
-//! tabs at `/json/list`, opens one tab's socket on the same loopback endpoint, and
-//! asks it for the https://www.linkedin.com/ cookies. Chrome keeps its own cookie
-//! encryption: no Chrome file is opened or copied, and nothing is saved.
+//! Chrome 144+ can "Allow remote debugging" at chrome://inspect/#remote-debugging.
+//! Chrome then writes its browser socket to `DevToolsActivePort` in the user data
+//! directory, serves no `/json` listing, and asks for permission on every
+//! connection. linkclaw reads that file, opens the socket on 127.0.0.1 only, reads
+//! Chrome's User-Agent, attaches to one open tab, asks it for the
+//! https://www.linkedin.com/ cookies, and detaches. Chrome keeps its own cookie
+//! encryption: no other Chrome file is opened, and nothing is saved.
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::Url;
-use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tungstenite::protocol::WebSocketConfig;
@@ -22,150 +24,163 @@ use tungstenite::{Message, WebSocket};
 use crate::error::AppError;
 use crate::firefox::{Browser, Secret, Session};
 
-/// The resident-Chrome port fabcli, sfabcli, mixamocli, spliceclaw and robcli share.
-pub(crate) const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:9223";
-pub(crate) const ENDPOINT_ENV: &str = "LINKCLAW_CDP";
-/// Opened by `linkclaw auth open` for a manual sign-in.
-pub(crate) const SIGN_IN_URL: &str = "https://www.linkedin.com/login";
+pub(crate) const ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
 const COOKIE_URL: &str = "https://www.linkedin.com/";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_BODY: u64 = 1 << 20;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Chrome holds the socket while its permission dialog is open.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_MESSAGE: usize = 1 << 20;
 const MAX_MESSAGES: usize = 256;
-const CALL_ID: u64 = 1;
 
-/// A validated loopback DevTools address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Endpoint {
-    /// As written in a URL: `127.0.0.1`, `localhost`, or `[::1]`.
-    host: String,
-    port: u16,
-}
-
-impl Endpoint {
-    /// Accept `http://<loopback>:<port>` with no path, query, or credentials.
-    pub fn parse(text: &str) -> Option<Self> {
-        let url = Url::parse(text.trim()).ok()?;
-        if url.scheme() != "http"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !matches!(url.path(), "" | "/")
-        {
-            return None;
+/// Chrome's standard user data directory, where `DevToolsActivePort` appears.
+pub(crate) fn user_data_dir(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    let var = |key: &str| env(key).filter(|value| !value.as_os_str().is_empty());
+    match os {
+        "windows" => {
+            var("LOCALAPPDATA").map(|root| root.join("Google").join("Chrome").join("User Data"))
         }
-        let host = url.host_str()?;
-        let host = if host.eq_ignore_ascii_case("localhost") {
-            "localhost".to_owned()
-        } else {
-            let ip: IpAddr = host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse()
-                .ok()?;
-            if !ip.is_loopback() {
-                return None;
-            }
-            match ip {
-                IpAddr::V4(ip) => ip.to_string(),
-                IpAddr::V6(ip) => format!("[{ip}]"),
-            }
-        };
-        Some(Self {
-            host,
-            port: url.port_or_known_default()?,
-        })
-    }
-
-    pub fn url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
-    }
-
-    fn socket_addrs(&self) -> Vec<SocketAddr> {
-        let host = self.host.trim_start_matches('[').trim_end_matches(']');
-        (host, self.port)
-            .to_socket_addrs()
-            .map(|addrs| addrs.filter(|addr| addr.ip().is_loopback()).collect())
-            .unwrap_or_default()
+        "macos" => var("HOME").map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join("Google")
+                .join("Chrome")
+        }),
+        _ => var("HOME").map(|home| home.join(".config").join("google-chrome")),
     }
 }
 
-/// `LINKCLAW_CDP` (a loopback `http://` address), else `http://127.0.0.1:9223`.
-pub(crate) fn endpoint(configured: Option<&str>) -> Result<Endpoint, AppError> {
-    let text = configured
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .unwrap_or(DEFAULT_ENDPOINT);
-    Endpoint::parse(text).ok_or_else(|| {
-        AppError::new(
-            "chrome_endpoint_invalid",
-            "LINKCLAW_CDP must be a loopback http address such as http://127.0.0.1:9223.",
-            "Fix or unset LINKCLAW_CDP.",
-        )
-    })
-}
-
-fn unavailable() -> AppError {
+pub(crate) fn unavailable() -> AppError {
     AppError::new(
         "chrome_unavailable",
-        "The resident Chrome is not reachable over the DevTools protocol.",
-        "Start Chrome with --remote-debugging-port=9223 and its own --user-data-dir (the browser fabcli uses) and sign in there with linkclaw auth open, or select Firefox with --browser firefox. Set LINKCLAW_CDP for another loopback port.",
+        "Chrome is not running with remote debugging allowed.",
+        "Start Chrome and allow remote debugging at chrome://inspect/#remote-debugging, or select Firefox with --browser firefox.",
+    )
+}
+
+fn refused() -> AppError {
+    AppError::new(
+        "chrome_refused",
+        "Chrome did not allow the debugging connection.",
+        "Click Allow in Chrome's dialog within 60 seconds; Chrome asks on every connection.",
     )
 }
 
 fn failed() -> AppError {
     AppError::new(
         "chrome_failed",
-        "The resident Chrome did not answer the session request.",
-        "Check that the endpoint is a Chrome DevTools port. Do not retry in a loop.",
+        "Chrome did not answer the session request.",
+        "Check that remote debugging is allowed in Chrome. Do not retry in a loop.",
     )
 }
 
 fn no_page() -> AppError {
     AppError::new(
         "chrome_no_page",
-        "The resident Chrome has no open tab to ask for the LinkedIn session.",
-        "Open any tab in that Chrome, or run linkclaw auth open.",
+        "Chrome has no open tab to ask for the LinkedIn session.",
+        "Open any tab in Chrome, then run once more.",
     )
 }
 
-fn http() -> Result<Client, AppError> {
-    Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(TIMEOUT)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| unavailable())
-}
-
-fn body_json(response: Response) -> Result<Value, AppError> {
-    if !response.status().is_success() {
-        return Err(failed());
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(MAX_BODY + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| failed())?;
-    if bytes.len() as u64 > MAX_BODY {
-        return Err(failed());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| failed())
-}
-
-fn get_json(endpoint: &Endpoint, path: &str) -> Result<Value, AppError> {
-    let response = http()?
-        .get(format!("{}{path}", endpoint.url()))
-        .send()
+/// The browser socket from `DevToolsActivePort`: a port line, then `/devtools/browser/<id>`.
+fn active_socket(dir: &Path) -> Result<(SocketAddr, String), AppError> {
+    let mut text = String::new();
+    std::fs::File::open(dir.join(ACTIVE_PORT_FILE))
+        .and_then(|file| file.take(4_096).read_to_string(&mut text))
         .map_err(|_| unavailable())?;
-    body_json(response)
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let port = lines
+        .next()
+        .and_then(|line| line.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(failed)?;
+    let path = lines
+        .next()
+        .filter(|path| {
+            path.len() <= 200
+                && path.strip_prefix("/devtools/browser/").is_some_and(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        })
+        .ok_or_else(failed)?;
+    Ok((
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        format!("ws://127.0.0.1:{port}{path}"),
+    ))
+}
+
+/// One browser websocket. Calls are answered by id; events in between are skipped.
+struct Cdp {
+    socket: WebSocket<TcpStream>,
+    next_id: u64,
+}
+
+impl Cdp {
+    fn open(dir: &Path) -> Result<Self, AppError> {
+        let (addr, ws_url) = active_socket(dir)?;
+        // A stale file after Chrome exits points at a closed port.
+        let stream =
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| unavailable())?;
+        stream
+            .set_read_timeout(Some(PROMPT_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(WRITE_TIMEOUT)))
+            .map_err(|_| failed())?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) =
+            tungstenite::client::client_with_config(ws_url.as_str(), stream, Some(config))
+                .map_err(|_| refused())?;
+        Ok(Self { socket, next_id: 0 })
+    }
+
+    /// Send one command, optionally to an attached session, and return its `result`.
+    fn call(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AppError> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut request = json!({ "id": id, "method": method, "params": params });
+        if let Some(session) = session {
+            request["sessionId"] = json!(session);
+        }
+        self.socket
+            .send(Message::text(request.to_string()))
+            .map_err(|_| failed())?;
+        for _ in 0..MAX_MESSAGES {
+            let text = match self.socket.read().map_err(|_| failed())? {
+                Message::Text(text) => text,
+                Message::Close(_) => return Err(failed()),
+                _ => continue,
+            };
+            let mut message: Value = serde_json::from_str(text.as_str()).map_err(|_| failed())?;
+            if message.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if message.get("error").is_some() {
+                return Err(failed());
+            }
+            return Ok(message["result"].take());
+        }
+        Err(failed())
+    }
+}
+
+impl Drop for Cdp {
+    fn drop(&mut self) {
+        let _ = self.socket.close(None);
+    }
 }
 
 /// Chrome's own User-Agent, so LinkedIn sees the browser that holds the session.
 fn user_agent(version: &Value) -> Option<String> {
-    let agent = version.get("User-Agent").and_then(Value::as_str)?;
+    let agent = version.get("userAgent").and_then(Value::as_str)?;
     (agent.starts_with("Mozilla/5.0 ")
         && agent.contains("Chrome/")
         && agent.len() <= 512
@@ -174,13 +189,13 @@ fn user_agent(version: &Value) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct ListedPage {
+struct TargetInfo {
+    #[serde(rename = "targetId")]
+    id: String,
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
     url: String,
-    #[serde(rename = "webSocketDebuggerUrl", default)]
-    ws_url: String,
 }
 
 fn on_linkedin(url: &str) -> bool {
@@ -191,10 +206,10 @@ fn on_linkedin(url: &str) -> bool {
 }
 
 /// Any page answers for any URL. A linkedin.com tab is preferred when one is open.
-fn pick_page(pages: &[ListedPage]) -> Option<&ListedPage> {
-    let pages: Vec<&ListedPage> = pages
+fn pick_page(targets: &[TargetInfo]) -> Option<&TargetInfo> {
+    let pages: Vec<&TargetInfo> = targets
         .iter()
-        .filter(|page| page.kind == "page" && !page.ws_url.is_empty())
+        .filter(|target| target.kind == "page")
         .collect();
     pages
         .iter()
@@ -203,70 +218,7 @@ fn pick_page(pages: &[ListedPage]) -> Option<&ListedPage> {
         .copied()
 }
 
-/// The page socket must stay on the endpoint's own host and port.
-fn socket_url(endpoint: &Endpoint, ws_url: &str) -> Option<String> {
-    let url = Url::parse(ws_url).ok()?;
-    let same_host = url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case(&endpoint.host));
-    (url.scheme() == "ws"
-        && same_host
-        && url.port_or_known_default() == Some(endpoint.port)
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then(|| url.to_string())
-}
-
-fn connect(endpoint: &Endpoint, ws_url: &str) -> Result<WebSocket<TcpStream>, AppError> {
-    let stream = endpoint
-        .socket_addrs()
-        .iter()
-        .find_map(|addr| TcpStream::connect_timeout(addr, CONNECT_TIMEOUT).ok())
-        .ok_or_else(unavailable)?;
-    stream
-        .set_read_timeout(Some(TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(TIMEOUT)))
-        .map_err(|_| failed())?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_BODY as usize))
-        .max_frame_size(Some(MAX_BODY as usize));
-    let (socket, _) = tungstenite::client::client_with_config(ws_url, stream, Some(config))
-        .map_err(|_| failed())?;
-    Ok(socket)
-}
-
-/// One `Network.getCookies` call for https://www.linkedin.com/. Events are skipped.
-fn linkedin_cookies(socket: &mut WebSocket<TcpStream>) -> Result<Vec<Value>, AppError> {
-    let request = json!({
-        "id": CALL_ID,
-        "method": "Network.getCookies",
-        "params": { "urls": [COOKIE_URL] }
-    });
-    socket
-        .send(Message::text(request.to_string()))
-        .map_err(|_| failed())?;
-    for _ in 0..MAX_MESSAGES {
-        let text = match socket.read().map_err(|_| failed())? {
-            Message::Text(text) => text,
-            Message::Close(_) => return Err(failed()),
-            _ => continue,
-        };
-        let mut message: Value = serde_json::from_str(text.as_str()).map_err(|_| failed())?;
-        if message.get("id").and_then(Value::as_u64) != Some(CALL_ID) {
-            continue;
-        }
-        if message.get("error").is_some() {
-            return Err(failed());
-        }
-        return match message["result"]["cookies"].take() {
-            Value::Array(cookies) => Ok(cookies),
-            _ => Err(failed()),
-        };
-    }
-    Err(failed())
-}
-
-/// The single unexpired, unpartitioned value of `name` on www.linkedin.com.
+/// The unexpired, unpartitioned values of `name` on www.linkedin.com.
 fn pick(cookies: &[Value], name: &str, now_seconds: u64) -> BTreeSet<String> {
     let mut values = BTreeSet::new();
     for cookie in cookies {
@@ -310,58 +262,62 @@ fn pick_session(cookies: &[Value], now_seconds: u64) -> Result<(String, String),
             } else {
                 "session_ambiguous"
             },
-            "No unique unexpired LinkedIn session was found in the resident Chrome.",
-            "Run linkclaw auth open and sign in to LinkedIn in that Chrome. Partitioned cookies are not selected.",
+            "No unique unexpired LinkedIn session was found in Chrome.",
+            "Sign in to linkedin.com in Chrome. Partitioned cookies are not selected.",
         ));
     }
     Ok((li_at.pop_first().unwrap(), jsessionid.pop_first().unwrap()))
 }
 
-pub(crate) fn read_session(endpoint: &Endpoint, now_seconds: u64) -> Result<Session, AppError> {
-    let agent = user_agent(&get_json(endpoint, "/json/version")?).ok_or_else(failed)?;
-    let pages: Vec<ListedPage> =
-        serde_json::from_value(get_json(endpoint, "/json/list")?).map_err(|_| failed())?;
-    let page = pick_page(&pages).ok_or_else(no_page)?;
-    let ws_url = socket_url(endpoint, &page.ws_url).ok_or_else(failed)?;
-    let mut socket = connect(endpoint, &ws_url)?;
-    let cookies = linkedin_cookies(&mut socket);
-    let _ = socket.close(None);
-    let (li_at, jsessionid) = pick_session(&cookies?, now_seconds)?;
+/// Read the User-Agent, attach to one tab through the browser socket, ask it, then detach.
+pub(crate) fn read_session(dir: &Path, now_seconds: u64) -> Result<Session, AppError> {
+    let mut cdp = Cdp::open(dir)?;
+    let agent = user_agent(&cdp.call(None, "Browser.getVersion", json!({}))?).ok_or_else(failed)?;
+    let mut targets = cdp.call(None, "Target.getTargets", json!({}))?;
+    let targets: Vec<TargetInfo> =
+        serde_json::from_value(targets["targetInfos"].take()).map_err(|_| failed())?;
+    let page = pick_page(&targets).ok_or_else(no_page)?;
+    let attached = cdp.call(
+        None,
+        "Target.attachToTarget",
+        json!({ "targetId": page.id, "flatten": true }),
+    )?;
+    let session = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .ok_or_else(failed)?
+        .to_owned();
+    let cookies = cdp.call(
+        Some(&session),
+        "Network.getCookies",
+        json!({ "urls": [COOKIE_URL] }),
+    );
+    let _ = cdp.call(
+        None,
+        "Target.detachFromTarget",
+        json!({ "sessionId": session }),
+    );
+    let mut cookies = cookies?;
+    let Value::Array(cookies) = cookies["cookies"].take() else {
+        return Err(failed());
+    };
+    let (li_at, jsessionid) = pick_session(&cookies, now_seconds)?;
     Ok(Session {
         browser: Browser::Chrome,
-        location: endpoint.url(),
+        location: dir.display().to_string(),
         li_at: Secret::new(li_at)?,
         jsessionid: Secret::new(jsessionid)?,
         user_agent: agent,
     })
 }
 
-/// Open the LinkedIn login page in a new tab of the resident Chrome. Nothing is read.
-pub(crate) fn open_sign_in(endpoint: &Endpoint) -> Result<(), AppError> {
-    let response = http()?
-        .put(format!("{}/json/new?{SIGN_IN_URL}", endpoint.url()))
-        .send()
-        .map_err(|_| unavailable())?;
-    let target = body_json(response)?;
-    if target.get("id").and_then(Value::as_str).is_none() {
-        return Err(failed());
-    }
-    Ok(())
-}
-
-/// For `doctor`: whether the endpoint answers, and the browser version string. No cookie is requested.
-pub(crate) fn probe(endpoint: &Endpoint) -> Value {
-    match get_json(endpoint, "/json/version") {
-        Ok(version) => json!({
-            "reachable": true,
-            "browser": version.get("Browser").and_then(Value::as_str)
-        }),
-        Err(_) => json!({ "reachable": false }),
-    }
+/// For `doctor`: whether Chrome has written `DevToolsActivePort`. No socket is opened.
+pub(crate) fn active_port_present(dir: &Path) -> bool {
+    dir.join(ACTIVE_PORT_FILE).is_file()
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -370,9 +326,10 @@ pub(crate) mod tests {
     use super::*;
 
     const NOW: u64 = 1_000;
-    pub(crate) const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    const BROWSER_PATH: &str = "/devtools/browser/0a1b-2c3d";
+    const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
-    pub(crate) fn cookie(name: &str, domain: &str, value: &str, expires: f64) -> Value {
+    fn cookie(name: &str, domain: &str, value: &str, expires: f64) -> Value {
         json!({
             "name": name,
             "domain": domain,
@@ -383,7 +340,7 @@ pub(crate) mod tests {
         })
     }
 
-    pub(crate) fn signed_in() -> Vec<Value> {
+    fn signed_in() -> Vec<Value> {
         vec![
             cookie("li_at", ".www.linkedin.com", "synthetic-li-at", 5_000.0),
             cookie(
@@ -396,146 +353,97 @@ pub(crate) mod tests {
         ]
     }
 
-    fn read_head(stream: &mut TcpStream) -> String {
+    fn read_head(stream: &mut TcpStream) {
         let mut head = Vec::new();
         let mut byte = [0u8; 1];
         while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
             head.push(byte[0]);
         }
-        String::from_utf8_lossy(&head).into_owned()
     }
 
-    fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
-        let body = body.to_string();
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    }
-
-    pub(crate) struct Fake {
-        pub cookies: Vec<Value>,
-        /// Host and port written into webSocketDebuggerUrl. None uses the fake itself.
-        pub ws_host: Option<String>,
-        pub pages: bool,
-        pub agent: &'static str,
-    }
-
-    impl Fake {
-        pub fn with(cookies: Vec<Value>) -> Self {
-            Self {
-                cookies,
-                ws_host: None,
-                pages: true,
-                agent: AGENT,
-            }
-        }
-    }
-
-    /// A fake resident Chrome. Request lines and CDP calls are sent back to the test.
-    pub(crate) fn serve(fake: Fake) -> (Endpoint, mpsc::Receiver<String>) {
+    /// A fake everyday Chrome: one browser socket, found through DevToolsActivePort.
+    /// `refuse` answers the handshake with 403, as when the permission dialog is denied.
+    fn serve(
+        cookies: Vec<Value>,
+        agent: &'static str,
+        refuse: bool,
+    ) -> (tempfile::TempDir, mpsc::Receiver<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let ws_host = fake.ws_host.unwrap_or_else(|| format!("127.0.0.1:{port}"));
-        let (seen, requests) = mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(ACTIVE_PORT_FILE),
+            format!(
+                "{}\n{BROWSER_PATH}\n",
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        let (seen, calls) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut peek = [0u8; 16];
-                let mut read = 0;
-                for _ in 0..200 {
-                    read = stream.peek(&mut peek).unwrap_or(0);
-                    if read == peek.len() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                if peek[..read].starts_with(b"GET /devtools/") {
-                    let mut socket = tungstenite::accept(stream).unwrap();
-                    let call = socket.read().unwrap().into_text().unwrap();
-                    let _ = seen.send(call.as_str().to_owned());
-                    let id = serde_json::from_str::<Value>(call.as_str()).unwrap()["id"].clone();
-                    let event = json!({ "method": "Network.dataReceived", "params": {} });
-                    socket.send(Message::text(event.to_string())).unwrap();
-                    let reply = json!({ "id": id, "result": { "cookies": fake.cookies } });
-                    socket.send(Message::text(reply.to_string())).unwrap();
-                    let _ = socket.read();
+                if refuse {
+                    read_head(&mut stream);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                     continue;
                 }
-                let head = read_head(&mut stream);
-                let line = head.lines().next().unwrap_or_default().to_owned();
-                let _ = seen.send(line.clone());
-                if line.starts_with("GET /json/version ") {
-                    respond(
-                        &mut stream,
-                        "200 OK",
-                        &json!({ "Browser": "Chrome/158.0", "User-Agent": fake.agent }),
-                    );
-                } else if line.starts_with("GET /json/list ") {
-                    let mut pages = vec![json!({
-                        "type": "service_worker",
-                        "url": "https://www.linkedin.com/sw.js",
-                        "webSocketDebuggerUrl": format!("ws://{ws_host}/devtools/page/SW")
-                    })];
-                    if fake.pages {
-                        pages.push(json!({
-                            "type": "page",
-                            "url": "https://www.fab.com/",
-                            "webSocketDebuggerUrl": format!("ws://{ws_host}/devtools/page/FAB")
-                        }));
-                    }
-                    respond(&mut stream, "200 OK", &json!(pages));
-                } else if line.starts_with("PUT /json/new?") {
-                    respond(&mut stream, "200 OK", &json!({ "id": "NEW" }));
-                } else {
-                    respond(&mut stream, "404 Not Found", &json!({}));
+                let mut socket = tungstenite::accept(stream).unwrap();
+                while let Ok(Message::Text(text)) = socket.read() {
+                    let call: Value = serde_json::from_str(text.as_str()).unwrap();
+                    let _ = seen.send(call.clone());
+                    let session = call.get("sessionId").and_then(Value::as_str);
+                    let result = match (call["method"].as_str().unwrap(), session) {
+                        ("Browser.getVersion", None) => {
+                            json!({ "product": "Chrome/158.0", "userAgent": agent })
+                        }
+                        ("Target.getTargets", None) => json!({ "targetInfos": [
+                            { "targetId": "SW", "type": "service_worker", "url": "https://www.linkedin.com/sw.js" },
+                            { "targetId": "MAIL", "type": "page", "url": "https://mail.example.com/" },
+                            { "targetId": "LINKEDIN", "type": "page", "url": "https://www.linkedin.com/feed/" }
+                        ] }),
+                        ("Target.attachToTarget", None) => json!({ "sessionId": "S1" }),
+                        ("Network.getCookies", Some("S1")) => json!({ "cookies": cookies }),
+                        ("Target.detachFromTarget", None) => json!({}),
+                        _ => {
+                            let error = json!({ "id": call["id"], "error": { "code": -32601 } });
+                            socket.send(Message::text(error.to_string())).unwrap();
+                            continue;
+                        }
+                    };
+                    let event = json!({ "method": "Target.targetInfoChanged", "params": {} });
+                    socket.send(Message::text(event.to_string())).unwrap();
+                    let reply = json!({ "id": call["id"], "result": result });
+                    socket.send(Message::text(reply.to_string())).unwrap();
                 }
             }
         });
-        let endpoint = Endpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap();
-        (endpoint, requests)
-    }
-
-    pub(crate) fn closed_endpoint() -> Endpoint {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        Endpoint::parse(&format!("http://127.0.0.1:{port}")).unwrap()
+        (dir, calls)
     }
 
     #[test]
-    fn endpoint_accepts_loopback_http_only() {
-        for good in [
-            "http://127.0.0.1:9223",
-            "http://127.0.0.1:9223/",
-            " http://localhost:9222 ",
-            "http://[::1]:9223",
-        ] {
-            assert!(Endpoint::parse(good).is_some(), "{good}");
-        }
-        for bad in [
-            "https://127.0.0.1:9223",
-            "http://192.168.1.10:9223",
-            "http://example.com:9223",
-            "http://127.0.0.1:9223/json",
-            "http://user:pw@127.0.0.1:9223",
-            "ws://127.0.0.1:9223",
-            "127.0.0.1:9223",
-        ] {
-            assert!(Endpoint::parse(bad).is_none(), "{bad}");
-        }
-        assert_eq!(endpoint(None).unwrap().url(), DEFAULT_ENDPOINT);
+    fn standard_directories_follow_the_os() {
+        let windows = |key: &str| {
+            (key == "LOCALAPPDATA").then(|| PathBuf::from("C:\\Users\\me\\AppData\\Local"))
+        };
         assert_eq!(
-            endpoint(Some("http://localhost:9333")).unwrap().url(),
-            "http://localhost:9333"
+            user_data_dir("windows", windows),
+            Some(
+                PathBuf::from("C:\\Users\\me\\AppData\\Local")
+                    .join("Google")
+                    .join("Chrome")
+                    .join("User Data")
+            )
         );
+        let home = |key: &str| (key == "HOME").then(|| PathBuf::from("/Users/me"));
         assert_eq!(
-            endpoint(Some("http://10.0.0.5:9223")).unwrap_err().code,
-            "chrome_endpoint_invalid"
+            user_data_dir("macos", home),
+            Some(PathBuf::from(
+                "/Users/me/Library/Application Support/Google/Chrome"
+            ))
         );
+        assert_eq!(user_data_dir("windows", |_| None), None);
     }
 
     #[test]
@@ -543,7 +451,6 @@ pub(crate) mod tests {
         let (li_at, jsessionid) = pick_session(&signed_in(), NOW).unwrap();
         assert_eq!(li_at, "synthetic-li-at");
         assert_eq!(jsessionid, "\"ajax:1234567890123456789\"");
-
         let mut cookies = signed_in();
         cookies.push(cookie("li_at", ".www.linkedin.com", "other", 5_000.0));
         assert_eq!(
@@ -564,78 +471,87 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reads_the_session_and_chrome_user_agent() {
-        let (endpoint, requests) = serve(Fake::with(signed_in()));
-        let session = read_session(&endpoint, NOW).unwrap();
+    fn reads_the_session_and_user_agent_then_detaches() {
+        let (dir, calls) = serve(signed_in(), AGENT, false);
+        let session = read_session(dir.path(), NOW).unwrap();
         assert_eq!(session.browser, Browser::Chrome);
-        assert_eq!(session.location, endpoint.url());
         assert_eq!(session.user_agent, AGENT);
         assert_eq!(session.csrf_token().unwrap(), "ajax:1234567890123456789");
         assert!(!format!("{session:?}").contains("synthetic-li-at"));
-        assert_eq!(requests.recv().unwrap(), "GET /json/version HTTP/1.1");
-        assert_eq!(requests.recv().unwrap(), "GET /json/list HTTP/1.1");
-        let call: Value = serde_json::from_str(&requests.recv().unwrap()).unwrap();
-        assert_eq!(call["method"], "Network.getCookies");
-        assert_eq!(call["params"]["urls"], json!([COOKIE_URL]));
+        let calls: Vec<Value> = calls.try_iter().collect();
+        let methods: Vec<&str> = calls
+            .iter()
+            .map(|call| call["method"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "Browser.getVersion",
+                "Target.getTargets",
+                "Target.attachToTarget",
+                "Network.getCookies",
+                "Target.detachFromTarget"
+            ]
+        );
+        assert_eq!(calls[2]["params"]["targetId"], "LINKEDIN");
+        assert_eq!(calls[3]["sessionId"], "S1");
+        assert_eq!(calls[3]["params"]["urls"], json!([COOKIE_URL]));
     }
 
     #[test]
-    fn odd_user_agent_page_and_socket_fail_closed() {
-        let mut fake = Fake::with(signed_in());
-        fake.agent = "curl/8.0";
-        let (endpoint, _requests) = serve(fake);
+    fn signed_out_odd_agent_and_denied_dialog_fail_closed() {
+        let (dir, _calls) = serve(vec![], AGENT, false);
         assert_eq!(
-            read_session(&endpoint, NOW).unwrap_err().code,
-            "chrome_failed"
-        );
-
-        let mut fake = Fake::with(signed_in());
-        fake.ws_host = Some("evil.example:80".to_owned());
-        let (endpoint, _requests) = serve(fake);
-        assert_eq!(
-            read_session(&endpoint, NOW).unwrap_err().code,
-            "chrome_failed"
-        );
-
-        let mut fake = Fake::with(signed_in());
-        fake.pages = false;
-        let (endpoint, _requests) = serve(fake);
-        assert_eq!(
-            read_session(&endpoint, NOW).unwrap_err().code,
-            "chrome_no_page"
-        );
-
-        let (endpoint, _requests) = serve(Fake::with(vec![]));
-        assert_eq!(
-            read_session(&endpoint, NOW).unwrap_err().code,
+            read_session(dir.path(), NOW).unwrap_err().code,
             "session_missing"
         );
+        let (dir, _calls) = serve(signed_in(), "curl/8.0", false);
+        assert_eq!(
+            read_session(dir.path(), NOW).unwrap_err().code,
+            "chrome_failed"
+        );
+        let (dir, _calls) = serve(signed_in(), AGENT, true);
+        assert_eq!(
+            read_session(dir.path(), NOW).unwrap_err().code,
+            "chrome_refused"
+        );
     }
 
     #[test]
-    fn closed_port_is_unavailable() {
-        let endpoint = closed_endpoint();
+    fn missing_stale_or_malformed_active_port() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!active_port_present(dir.path()));
         assert_eq!(
-            read_session(&endpoint, NOW).unwrap_err().code,
+            read_session(dir.path(), NOW).unwrap_err().code,
             "chrome_unavailable"
         );
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            dir.path().join(ACTIVE_PORT_FILE),
+            format!("{closed}\n{BROWSER_PATH}\n"),
+        )
+        .unwrap();
+        assert!(active_port_present(dir.path()));
         assert_eq!(
-            open_sign_in(&endpoint).unwrap_err().code,
+            read_session(dir.path(), NOW).unwrap_err().code,
             "chrome_unavailable"
         );
-        assert_eq!(probe(&endpoint)["reachable"], false);
-    }
-
-    #[test]
-    fn open_and_probe_use_the_http_side() {
-        let (endpoint, requests) = serve(Fake::with(vec![]));
-        open_sign_in(&endpoint).unwrap();
-        assert_eq!(
-            requests.recv().unwrap(),
-            format!("PUT /json/new?{SIGN_IN_URL} HTTP/1.1")
-        );
-        let report = probe(&endpoint);
-        assert_eq!(report["reachable"], true);
-        assert_eq!(report["browser"], "Chrome/158.0");
+        for bad in [
+            "9223\n/devtools/page/x",
+            "0\n/devtools/browser/x",
+            "9223\n/devtools/browser/../x",
+            "9223",
+        ] {
+            std::fs::write(dir.path().join(ACTIVE_PORT_FILE), bad).unwrap();
+            assert_eq!(
+                read_session(dir.path(), NOW).unwrap_err().code,
+                "chrome_failed",
+                "{bad}"
+            );
+        }
     }
 }

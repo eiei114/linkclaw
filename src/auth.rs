@@ -12,9 +12,9 @@ pub(crate) fn browser_profile_conflict() -> AppError {
     )
 }
 
-/// `--browser chrome` reads the resident Chrome, `--browser firefox` or `--profile`
+/// `--browser chrome` reads your everyday Chrome, `--browser firefox` or `--profile`
 /// reads Firefox. `auto` (the default) reads Chrome and falls back to Firefox only
-/// when nothing answers on the DevTools port. Once Chrome answers, its result
+/// when Chrome is not running with remote debugging allowed. Once Chrome answers, its result
 /// stands: a missing or ambiguous session never switches browsers or accounts.
 pub(crate) fn resolve(
     choice: Option<BrowserChoice>,
@@ -49,7 +49,7 @@ mod tests {
     }
 
     fn chrome_ok() -> Result<Session, AppError> {
-        Ok(session(Browser::Chrome, "http://127.0.0.1:9223"))
+        Ok(session(Browser::Chrome, "User Data"))
     }
 
     fn chrome_down() -> Result<Session, AppError> {

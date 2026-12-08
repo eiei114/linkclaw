@@ -12,14 +12,16 @@ use crate::linkedin::firefox_user_agent;
 
 pub(crate) struct Locations {
     pub firefox: PathBuf,
+    /// Chrome's standard user data directory, where `DevToolsActivePort` appears.
+    pub chrome: Option<PathBuf>,
 }
 
 impl Locations {
     pub fn discover() -> Result<Self, AppError> {
+        let env = |key: &str| std::env::var_os(key).map(PathBuf::from);
         Ok(Self {
-            firefox: firefox_config_dir(std::env::consts::OS, |key| {
-                std::env::var_os(key).map(PathBuf::from)
-            })?,
+            firefox: firefox_config_dir(std::env::consts::OS, env)?,
+            chrome: crate::chrome::user_data_dir(std::env::consts::OS, env),
         })
     }
 }
@@ -129,7 +131,7 @@ pub(crate) enum Browser {
 #[derive(Debug)]
 pub(crate) struct Session {
     pub browser: Browser,
-    /// Firefox profile name, or the resident Chrome's DevTools endpoint.
+    /// Firefox profile name, or Chrome's user data directory.
     pub location: String,
     pub li_at: Secret,
     pub jsessionid: Secret,

@@ -11,24 +11,20 @@ gogcli の OAuth は使わない。LinkedIn のセッションは cookie の `li
 
 | `--browser` | 読む場所 |
 | --- | --- |
-| `auto`（既定） | 常駐 Chrome。その DevTools ポートが応答しないときだけ Firefox |
-| `chrome` | 常駐 Chrome だけ |
+| `auto`（既定） | 普段の Chrome。Chrome がリモートデバッグを許可した状態で動いていないときだけ Firefox |
+| `chrome` | 普段の Chrome だけ |
 | `firefox` | Firefox だけ。`--profile <profiles.ini の Name>` を付けても Firefox |
 
-`auto` で Chrome が応答したあとは、ログインが無くても Firefox に切り替えない。別のアカウントに黙って移らないため。`--browser chrome` と `--profile` は同時に使えない（`browser_profile_conflict`）。
+`auto` で Chrome が応答したあとは、ログインが無くても、ダイアログで拒否しても Firefox に切り替えない。別のアカウントに黙って移らないため。`--browser chrome` と `--profile` は同時に使えない（`browser_profile_conflict`）。
 
-### 常駐 Chrome
+### 普段の Chrome
 
-[fabcli](https://github.com/eiei114/fabcli)・sfabcli・mixamocli・spliceclaw・robcli と共用する、`--remote-debugging-port` 付きで開いておく Chrome。linkclaw は `/json/version` から Chrome の User-Agent を、`/json/list` からタブを取り、そのタブに `Network.getCookies` で `https://www.linkedin.com/` の cookie だけを出してもらう。Chrome のファイルは開かず、暗号も解かない。LinkedIn には Chrome 自身の User-Agent で送る。
+spliceclaw・robcli と同じく、いつも使っている Chrome のログインをそのまま使う。Chrome 144 以降で、`chrome://inspect/#remote-debugging` から一度「リモートデバッグを許可」にしておく。
 
-```powershell
-# Chrome 136 以降は既定のプロファイルでデバッグポートを開けないので、専用の --user-data-dir を使う
-& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9223 --user-data-dir="$HOME\.chrome-cdp"
-linkclaw auth open        # その Chrome に LinkedIn のログイン画面を開く。ここでサインインする
-linkclaw whoami --live
-```
+Chrome は標準のユーザーデータフォルダ（Windows は `%LOCALAPPDATA%\Google\Chrome\User Data`）に `DevToolsActivePort` を書く。linkclaw はそれを読んで `127.0.0.1` のソケットにだけつなぎ、`Browser.getVersion` で Chrome の User-Agent を取り、開いているタブ1つに入って `Network.getCookies` で `https://www.linkedin.com/` の cookie だけを出してもらい、すぐ切り離す。Chrome の cookie ファイルは開かず、暗号も解かない。LinkedIn には Chrome 自身の User-Agent で送る。
 
-接続先は `http://127.0.0.1:9223`。別のポートは `LINKCLAW_CDP` で指定する（`127.0.0.1`・`localhost`・`::1` の `http://` だけ）。デバッグポートが開いている間は、同じ PC のプログラムならその Chrome を操作できる。使わないときは閉じる。
+- Chrome は接続のたびに許可のダイアログを出す（60 秒待つ）。拒否すると `chrome_refused`。つないでいる間は「自動テスト ソフトウェアによって制御されています」の帯が出る。
+- プロファイルを複数開いているときは、Chrome が決めた1つにつながる。読みたいプロファイルだけを開いておく。
 
 ### Firefox
 
@@ -45,18 +41,17 @@ User-Agent は実行中の OS に合わせ、バージョンは選んだプロ�
 
 ```powershell
 linkclaw doctor
-linkclaw auth open
 linkclaw auth status
 linkclaw whoami --live
 ```
 
 macOS では、このリポジトリで `cargo install --path . --locked` したあと、同じコマンドを使う。
 
-`--live` がないときは LinkedIn へ通信しない。セッションがあるかどうかだけを見る。`auth open` は常駐 Chrome にタブを1つ開くだけで、linkclaw 自身は LinkedIn に通信せず、cookie も読まない。
+`--live` がないときは LinkedIn へ通信しない。セッションがあるかどうかだけを見る。
 
 `--live` は `GET https://www.linkedin.com/voyager/api/me` を 1 回だけ送る。リトライしない。cookie 値、CSRF、レスポンス本文は出さない。
 
-`doctor` は常駐 Chrome が応答するか（`/json/version`）と、Firefox があるかだけを出す。cookie は読まない。
+`doctor` は Chrome が `DevToolsActivePort` を書いているかと、Firefox があるかだけを出す。Chrome にはつながず、cookie も読まない。
 
 ## まだやらないこと
 

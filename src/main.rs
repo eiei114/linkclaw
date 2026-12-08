@@ -40,10 +40,6 @@ fn failure(command: &str, error: &AppError) -> Value {
     })
 }
 
-fn chrome_endpoint() -> Result<chrome::Endpoint, AppError> {
-    chrome::endpoint(std::env::var(chrome::ENDPOINT_ENV).ok().as_deref())
-}
-
 fn now_seconds() -> Result<u64, AppError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -64,58 +60,34 @@ fn run(cli: &Cli) -> Result<Value, AppError> {
     }
     let locations = Locations::discover()?;
     match &cli.command {
-        Command::Doctor => {
-            // Loopback only: whether the resident Chrome answers. No cookie is requested.
-            let chrome = match chrome_endpoint() {
-                Ok(endpoint) => {
-                    let mut report = chrome::probe(&endpoint);
-                    report["endpoint"] = json!(endpoint.url());
-                    report
-                }
-                Err(error) => json!({ "error": error.code }),
-            };
-            Ok(success(
-                command,
-                "Browser presence only. Cookies were not read.",
-                json!({
-                    "os": std::env::consts::OS,
-                    "arch": std::env::consts::ARCH,
-                    "chromeCdp": chrome,
-                    "firefoxConfig": firefox_present(&locations.firefox),
-                    "firefoxExecutable": firefox_executable_present()
-                }),
-            ))
-        }
-        Command::Auth {
-            command: AuthCommand::Open,
-        } => {
-            if cli.profile.is_some() || cli.browser == Some(BrowserChoice::Firefox) {
-                return Err(AppError::new(
-                    "auth_open_chrome_only",
-                    "auth open opens the login page in the resident Chrome only.",
-                    "Omit --profile and --browser firefox. For Firefox, sign in to LinkedIn in that Firefox yourself.",
-                ));
-            }
-            let endpoint = chrome_endpoint()?;
-            chrome::open_sign_in(&endpoint)?;
-            Ok(success(
-                command,
-                "Opened the LinkedIn login page in the resident Chrome. Sign in there, then run linkclaw whoami --live. Nothing was read.",
-                json!({ "chromeEndpoint": endpoint.url(), "url": chrome::SIGN_IN_URL }),
-            ))
-        }
+        Command::Doctor => Ok(success(
+            command,
+            "Browser presence only. No socket was opened and cookies were not read.",
+            json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "chromeDevToolsActivePortPresent": locations
+                    .chrome
+                    .as_deref()
+                    .is_some_and(chrome::active_port_present),
+                "firefoxConfig": firefox_present(&locations.firefox),
+                "firefoxExecutable": firefox_executable_present()
+            }),
+        )),
         Command::Auth {
             command: AuthCommand::Status,
         }
         | Command::Whoami => {
             let now = now_seconds()?;
-            let chrome = || chrome::read_session(&chrome_endpoint()?, now);
+            let chrome = || match locations.chrome.as_deref() {
+                Some(dir) => chrome::read_session(dir, now),
+                None => Err(chrome::unavailable()),
+            };
             let firefox = |profile: Option<&str>| read_session(&locations.firefox, profile, now);
             let session = auth::resolve(cli.browser, cli.profile.as_deref(), &chrome, &firefox)?;
             let source = json!({
                 "browser": session.browser,
                 "firefoxProfile": (session.browser == Browser::Firefox).then_some(&session.location),
-                "chromeEndpoint": (session.browser == Browser::Chrome).then_some(&session.location),
             });
             if !cli.live {
                 let mut data = source;

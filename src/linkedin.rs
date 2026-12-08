@@ -70,7 +70,7 @@ pub(crate) fn fetch_me(session: &Session) -> Result<Account, AppError> {
         return Err(AppError::http(
             "session_rejected",
             "LinkedIn rejected the browser session.",
-            "Sign in to linkedin.com again in that browser (linkclaw auth open for the resident Chrome). Do not paste a cookie.",
+            "Sign in to linkedin.com again in that browser. Do not paste a cookie.",
             status.as_u16(),
         ));
     }
