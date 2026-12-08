@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 publish = false
-description = "Read your own LinkedIn session from Firefox and fetch your mini profile"
+description = "Read your own LinkedIn session from Chrome or Firefox and fetch your mini profile"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/eiei114/linkclaw"
 readme = "readme.md"
 authors = ["eiei114"]
-keywords = ["linkedin", "cli", "firefox"]
+keywords = ["linkedin", "cli", "chrome", "firefox"]
 categories = ["command-line-utilities"]
 include = [
     "Cargo.toml",
@@ -31,6 +31,7 @@ reqwest = { version = "0.12.28", default-features = false, features = ["blocking
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 zeroize = "1.9.1"
 
 [dev-dependencies]
