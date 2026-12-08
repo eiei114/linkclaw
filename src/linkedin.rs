@@ -43,10 +43,7 @@ pub(crate) fn fetch_me(session: &Session) -> Result<Account, AppError> {
     let client = Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(firefox_user_agent(
-            std::env::consts::OS,
-            session.firefox_version.as_deref(),
-        ))
+        .user_agent(session.user_agent.as_str())
         .default_headers(headers)
         .build()
         .map_err(|_| {
@@ -72,8 +69,8 @@ pub(crate) fn fetch_me(session: &Session) -> Result<Account, AppError> {
     if status.as_u16() == 401 || status.as_u16() == 403 || status.is_redirection() {
         return Err(AppError::http(
             "session_rejected",
-            "LinkedIn rejected the Firefox session.",
-            "Open linkedin.com in that Firefox profile and sign in again. Do not paste a cookie.",
+            "LinkedIn rejected the browser session.",
+            "Sign in to linkedin.com again in that browser (linkclaw auth open for the resident Chrome). Do not paste a cookie.",
             status.as_u16(),
         ));
     }
@@ -124,7 +121,7 @@ fn sensitive(value: &str) -> Result<HeaderValue, AppError> {
         AppError::new(
             "session_invalid",
             "The session header is invalid.",
-            "Sign in again in Firefox.",
+            "Sign in to LinkedIn again in the browser.",
         )
     })?;
     header.set_sensitive(true);

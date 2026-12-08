@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
+use crate::linkedin::firefox_user_agent;
 
 pub(crate) struct Locations {
     pub firefox: PathBuf,
@@ -96,7 +98,7 @@ impl fmt::Debug for Secret {
 }
 
 impl Secret {
-    fn new(value: String) -> Result<Self, AppError> {
+    pub(crate) fn new(value: String) -> Result<Self, AppError> {
         if value.is_empty()
             || value
                 .bytes()
@@ -105,7 +107,7 @@ impl Secret {
             return Err(AppError::new(
                 "session_invalid",
                 "The stored LinkedIn session cannot be used as a cookie header.",
-                "Sign in again in Firefox. Do not paste the cookie into the terminal.",
+                "Sign in to LinkedIn again in the browser. Do not paste the cookie into the terminal.",
             ));
         }
         Ok(Self(Zeroizing::new(value)))
@@ -116,13 +118,24 @@ impl Secret {
     }
 }
 
+/// Which browser holds the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Browser {
+    Chrome,
+    Firefox,
+}
+
 #[derive(Debug)]
 pub(crate) struct Session {
-    pub profile: String,
+    pub browser: Browser,
+    /// Firefox profile name, or the resident Chrome's DevTools endpoint.
+    pub location: String,
     pub li_at: Secret,
     pub jsessionid: Secret,
-    /// Firefox release from `compatibility.ini`, used only for the host User-Agent.
-    pub firefox_version: Option<String>,
+    /// The User-Agent of the browser that holds the session. Firefox's comes from
+    /// `compatibility.ini`; Chrome's from its own `/json/version`.
+    pub user_agent: String,
 }
 
 impl Session {
@@ -136,7 +149,7 @@ impl Session {
             return Err(AppError::new(
                 "session_invalid",
                 "The LinkedIn CSRF token is missing.",
-                "Open LinkedIn in the selected Firefox profile and sign in again.",
+                "Sign in to LinkedIn again in the browser that holds the session.",
             ));
         }
         Ok(token)
@@ -318,10 +331,14 @@ pub(crate) fn read_session(
         ));
     }
     Ok(Session {
-        profile,
+        browser: Browser::Firefox,
+        location: profile,
         li_at: Secret::new(li_at.pop().unwrap())?,
         jsessionid: Secret::new(jsessionid.pop().unwrap())?,
-        firefox_version: firefox_release(&directory),
+        user_agent: firefox_user_agent(
+            std::env::consts::OS,
+            firefox_release(&directory).as_deref(),
+        ),
     })
 }
 
@@ -436,7 +453,7 @@ mod tests {
         let database = root.path().join("main/cookies.sqlite");
         let before = std::fs::read(&database).unwrap();
         let session = read_session(root.path(), None, 1_000).unwrap();
-        assert_eq!(session.profile, "main");
+        assert_eq!(session.location, "main");
         assert_eq!(session.csrf_token().unwrap(), "ajax:1234567890123456789");
         assert!(!format!("{session:?}").contains("synthetic-li-at"));
         assert_eq!(std::fs::read(database).unwrap(), before);
@@ -536,7 +553,8 @@ mod tests {
         )
         .unwrap();
         let session = read_session(root.path(), None, 1_000).unwrap();
-        assert_eq!(session.firefox_version.as_deref(), Some("128.0.3"));
+        assert_eq!(session.browser, Browser::Firefox);
+        assert!(session.user_agent.ends_with("Firefox/128.0.3"));
         assert!(sanitize_version("128.0.3;Windows").is_none());
         assert!(sanitize_version("../128").is_none());
     }
@@ -568,7 +586,7 @@ mod tests {
         .unwrap();
         drop(db);
         let session = read_session(root.path(), None, 1_000).unwrap();
-        assert_eq!(session.profile, "main");
+        assert_eq!(session.location, "main");
         assert_eq!(session.csrf_token().unwrap(), "ajax:1234567890123456789");
     }
 }
